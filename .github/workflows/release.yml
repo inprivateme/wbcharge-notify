@@ -1,0 +1,78 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build APK + module zip
+        run: |
+          set -e
+          VERSION=$(grep '^version=' module/module.prop | cut -d= -f2)
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null || true
+          fi
+          AJAR="$SDK/platforms/android-34/android.jar"
+          BT="$SDK/build-tools/34.0.0"
+
+          mkdir -p out/classes out/dex out/mod
+          javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" -d out/classes \
+            $(find app/src -name '*.java')
+          java -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --output out/dex --min-api 30 --lib "$AJAR" \
+            $(find out/classes -name '*.class')
+          "$BT/aapt2" compile --dir app/res -o out/res.zip
+          "$BT/aapt2" link -o out/unsigned.apk -I "$AJAR" --manifest app/AndroidManifest.xml out/res.zip
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('out/unsigned.apk') as zi, zipfile.ZipFile('out/with_dex.apk','w') as zo:
+              for n in zi.namelist():
+                  info = zi.getinfo(n)
+                  new = zipfile.ZipInfo(n, date_time=info.date_time)
+                  new.compress_type = zipfile.ZIP_STORED if n == 'resources.arsc' else zipfile.ZIP_DEFLATED
+                  new.external_attr = info.external_attr
+                  zo.writestr(new, zi.read(n))
+              new = zipfile.ZipInfo('classes.dex', date_time=(2026,12,26,23,0,0))
+              new.compress_type = zipfile.ZIP_STORED
+              new.external_attr = 0o644 << 16
+              zo.writestr(new, open('out/dex/classes.dex','rb').read())
+          PY
+          "$BT/zipalign" -p -f 4 out/with_dex.apk out/aligned.apk
+          base64 -d ci_signing_key.b64 > out/ci_key.jks
+          java -jar "$BT/lib/apksigner.jar" sign --ks out/ci_key.jks \
+            --ks-key-alias wbc --ks-pass pass:wbcharge --key-pass pass:wbcharge \
+            --out out/WbChargeNotify_v1.apk out/aligned.apk
+          "$BT/zipalign" -c 4 out/WbChargeNotify_v1.apk
+          java -jar "$BT/lib/apksigner.jar" verify out/WbChargeNotify_v1.apk
+
+          cp out/WbChargeNotify_v1.apk out/mod/chargenotify.apk
+          cp module/module.prop module/service.sh out/mod/
+          (cd out/mod && zip -r "../wbcharge_notify_${VERSION}.zip" .)
+          md5sum out/WbChargeNotify_v1.apk "out/wbcharge_notify_${VERSION}.zip"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          VERSION=$(grep '^version=' module/module.prop | cut -d= -f2)
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" out/WbChargeNotify_v1.apk "out/wbcharge_notify_${VERSION}.zip" --clobber
+          else
+            gh release create "$VERSION" out/WbChargeNotify_v1.apk "out/wbcharge_notify_${VERSION}.zip" \
+              --target main --title "实时充电功率通知 $VERSION" \
+              --notes "自动构建产物：APK 与 Magisk 模块包（$VERSION）。"
+          fi
