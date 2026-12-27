@@ -1,0 +1,6 @@
+id=wbcharge_notify
+name=实时充电功率通知
+version=v1.6
+versionCode=7
+author=WorkBuddy
+description=锁屏两行实时充电通知：无线/有线、快充/慢充、功率、预计充满 + 电池状态；Qi/USB-C 图标；仅充电或满电时运行，不依赖 PixelXpert 或 LSPosed
